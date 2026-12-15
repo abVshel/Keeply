@@ -359,7 +359,9 @@ function mapImagePickerAsset(
 /**
  * Picks an image from the device gallery using `expo-image-picker`.
  */
-export async function pickImageFromLibrary(): Promise<PickedDocumentAsset | null> {
+export async function pickImageFromLibrary(options?: {
+  allowsEditing?: boolean;
+}): Promise<PickedDocumentAsset | null> {
   return withSystemModalGuard(async () => {
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!permission.granted) {
@@ -368,7 +370,7 @@ export async function pickImageFromLibrary(): Promise<PickedDocumentAsset | null
 
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
-      allowsEditing: false,
+      allowsEditing: options?.allowsEditing ?? false,
       quality: 0.8,
       exif: false,
     });

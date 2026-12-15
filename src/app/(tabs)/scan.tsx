@@ -24,6 +24,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   CategoryPixelIcon,
   DesktopBackground,
+  DocumentEnhanceModal,
   RetroButton,
   RetroConfirmDialog,
   RetroWindow,
@@ -181,6 +182,7 @@ export default function ScanDocumentScreen() {
   const [errorDialog, setErrorDialog] = useState<string | null>(null);
   const [draftReady, setDraftReady] = useState(false);
   const [restoredNotice, setRestoredNotice] = useState(false);
+  const [enhanceSource, setEnhanceSource] = useState<PickedDocumentAsset | null>(null);
 
   // Restore a persisted scan draft (Android may kill/recreate the app while the external
   // scanner Activity is open, which wipes all React state).
@@ -407,11 +409,41 @@ export default function ScanDocumentScreen() {
   const handleImportGallery = async () => {
     setErrorMsg(null);
     try {
-      const photo = await pickImageFromLibrary();
+      // Step 1: native crop/rotate editor; Step 2: Y2K Crop & Enhance modal.
+      const photo = await pickImageFromLibrary({ allowsEditing: true });
       if (!photo) return;
-      applyCapturedAsset(photo, 'GALLERY');
+      assertValidDocumentFile({
+        uri: photo.uri,
+        fileName: photo.fileName,
+        mimeType: photo.mimeType,
+        fileSize: photo.fileSize,
+      });
+      setEnhanceSource(photo);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Image selection failed.');
+    }
+  };
+
+  const handleEnhanceConfirm = async (enhancedUri: string) => {
+    setEnhanceSource(null);
+    try {
+      const fileName = `scan_${Date.now()}.jpg`;
+      const staged = await stageScanFile(enhancedUri, fileName);
+      applyCapturedAsset(
+        {
+          uri: staged.uri,
+          fileName,
+          mimeType: FILE_TYPE_TO_MIME.jpg,
+          fileSize: staged.size,
+        },
+        'GALLERY'
+      );
+    } catch (err) {
+      setErrorDialog(
+        err instanceof Error
+          ? `Image could not be processed: ${err.message}`
+          : 'Image could not be processed.'
+      );
     }
   };
 
@@ -822,6 +854,13 @@ export default function ScanDocumentScreen() {
             ) : null}
           </ScrollView>
         </KeyboardAvoidingView>
+
+        <DocumentEnhanceModal
+          visible={Boolean(enhanceSource)}
+          sourceUri={enhanceSource?.uri ?? null}
+          onCancel={() => setEnhanceSource(null)}
+          onConfirm={handleEnhanceConfirm}
+        />
 
         <RetroConfirmDialog
           visible={Boolean(errorDialog)}

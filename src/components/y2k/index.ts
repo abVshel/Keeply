@@ -1,5 +1,6 @@
 export * from './CategoryManagerModal';
 export * from './DesktopBackground';
+export * from './DocumentEnhanceModal';
 export * from './DocumentFormModal';
 export * from './PixelIcons';
 export * from './RetroButton';
