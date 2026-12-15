@@ -1,7 +1,7 @@
 import { CameraView, type FlashMode, useCameraPermissions } from 'expo-camera';
 import { Image } from 'expo-image';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
@@ -25,6 +25,7 @@ import {
   CategoryPixelIcon,
   DesktopBackground,
   RetroButton,
+  RetroConfirmDialog,
   RetroWindow,
   ScanningBeamPreview,
   ScanSuccessAnimation,
@@ -38,6 +39,13 @@ import {
   type PickedDocumentAsset,
 } from '@/services/fileService';
 import { isExpoGo } from '@/services/reminderService';
+import {
+  clearScanDraft,
+  emptyDraft,
+  loadScanDraft,
+  saveScanDraft,
+  stageScanFile,
+} from '@/services/scanDraftService';
 import { useCategoryStore } from '@/store/useCategoryStore';
 import { useDocumentStore } from '@/store/useDocumentStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
@@ -170,6 +178,70 @@ export default function ScanDocumentScreen() {
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedDocId, setSavedDocId] = useState<string | null>(null);
+  const [errorDialog, setErrorDialog] = useState<string | null>(null);
+  const [draftReady, setDraftReady] = useState(false);
+  const [restoredNotice, setRestoredNotice] = useState(false);
+
+  // Restore a persisted scan draft (Android may kill/recreate the app while the external
+  // scanner Activity is open, which wipes all React state).
+  useEffect(() => {
+    let active = true;
+    loadScanDraft()
+      .then((draft) => {
+        if (!active || !draft) return;
+        if (draft.stagedUri && draft.fileName) {
+          setCapturedAsset({
+            uri: draft.stagedUri,
+            fileName: draft.fileName,
+            mimeType: draft.mimeType,
+            fileSize: null,
+          });
+          setScanEngineTag('ML KIT SCAN');
+          setTitle(draft.title);
+          if (draft.categoryId) setCategoryId(draft.categoryId);
+          setExpirationDate(draft.expirationDate);
+          setReminderDays((draft.reminderDays as ReminderDays | null) ?? null);
+          setNotes(draft.notes);
+          setIsFavorite(draft.isFavorite);
+          setRestoredNotice(true);
+        } else if (draft.inFlight) {
+          setErrorDialog(
+            'The scanner was closed by Android before returning the result (low memory). Please scan again.'
+          );
+          clearScanDraft();
+        }
+      })
+      .finally(() => active && setDraftReady(true));
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist form edits alongside the staged image.
+  useEffect(() => {
+    if (!draftReady || !capturedAsset) return;
+    saveScanDraft({
+      ...emptyDraft(),
+      stagedUri: capturedAsset.uri,
+      fileName: capturedAsset.fileName,
+      mimeType: capturedAsset.mimeType,
+      title,
+      categoryId,
+      expirationDate,
+      reminderDays,
+      notes,
+      isFavorite,
+    });
+  }, [
+    draftReady,
+    capturedAsset,
+    title,
+    categoryId,
+    expirationDate,
+    reminderDays,
+    notes,
+    isFavorite,
+  ]);
 
   // Release fallback hardware camera session cleanly if user switches tabs while viewfinder is active
   useFocusEffect(
@@ -255,6 +327,8 @@ export default function ScanDocumentScreen() {
 
     setFallbackNotice(null);
     setLaunchingScanner(true);
+    // Mark scan as in-flight so a cold restart can route back here instead of Home.
+    await saveScanDraft({ ...emptyDraft(), inFlight: true });
     try {
       const { DocumentScanner, ResponseType, ScanDocumentResponseStatus } = nativeScanner;
       const result = await withSystemModalGuard(() =>
@@ -265,25 +339,26 @@ export default function ScanDocumentScreen() {
         })
       );
 
-      if (
-        result.status === ScanDocumentResponseStatus.Cancel ||
-        !result.scannedImages ||
-        result.scannedImages.length === 0
-      ) {
+      const scannedPath = result.scannedImages?.[0];
+      if (result.status === ScanDocumentResponseStatus.Cancel || !scannedPath) {
+        if (!capturedAsset) await clearScanDraft();
         return;
       }
 
-      const scannedPath = result.scannedImages[0];
-      if (!scannedPath) {
-        return;
-      }
-
+      // Copy the scanner's temporary output into persistent app storage right away.
       const asset = normalizeScannedImageAsset(scannedPath);
-      applyCapturedAsset(asset, 'ML KIT SCAN');
+      const staged = await stageScanFile(asset.uri, asset.fileName);
+      applyCapturedAsset(
+        { ...asset, uri: staged.uri, fileSize: staged.size },
+        'ML KIT SCAN'
+      );
     } catch (err) {
-      console.warn('[Keeply] ML Kit DocumentScanner error, falling back to expo-camera:', err);
-      await handleOpenFallbackCamera(
-        'Google ML Kit scanner could not start on this device. Switched to standard camera fallback.'
+      console.warn('[Keeply] ML Kit DocumentScanner error:', err);
+      await clearScanDraft();
+      setErrorDialog(
+        err instanceof Error
+          ? `Scan could not be processed: ${err.message}`
+          : 'Scan could not be processed.'
       );
     } finally {
       setLaunchingScanner(false);
@@ -341,6 +416,8 @@ export default function ScanDocumentScreen() {
   };
 
   const handleResetScan = () => {
+    clearScanDraft();
+    setRestoredNotice(false);
     setCapturedAsset(null);
     setIsCameraOpen(false);
     setIsCameraReady(false);
@@ -389,7 +466,10 @@ export default function ScanDocumentScreen() {
       handleResetScan();
       setSavedDocId(created.id);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save scanned document.');
+      const message = err instanceof Error ? err.message : 'Failed to save scanned document.';
+      console.warn('[Keeply] Save scan failed:', err);
+      setErrorMsg(message);
+      setErrorDialog(`Document was NOT saved: ${message}`);
     } finally {
       setSaving(false);
     }
@@ -413,6 +493,15 @@ export default function ScanDocumentScreen() {
               {errorMsg ? (
                 <View style={styles.errorBanner}>
                   <Text style={styles.errorText}>{errorMsg}</Text>
+                </View>
+              ) : null}
+
+              {restoredNotice ? (
+                <View style={styles.infoBanner}>
+                  <Text style={styles.infoBadgeLabel}>SCAN RESTORED</Text>
+                  <Text style={styles.infoText}>
+                    Your scanned document was recovered. Review the details and save it to the vault.
+                  </Text>
                 </View>
               ) : null}
 
@@ -733,6 +822,17 @@ export default function ScanDocumentScreen() {
             ) : null}
           </ScrollView>
         </KeyboardAvoidingView>
+
+        <RetroConfirmDialog
+          visible={Boolean(errorDialog)}
+          windowTitle="SCAN ERROR"
+          heading="OPERATION FAILED"
+          message={errorDialog ?? ''}
+          confirmLabel="OK"
+          singleAction
+          onConfirm={() => setErrorDialog(null)}
+          onCancel={() => setErrorDialog(null)}
+        />
 
         <ScanSuccessAnimation
           visible={Boolean(savedDocId)}
